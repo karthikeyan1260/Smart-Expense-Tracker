@@ -15,7 +15,7 @@ from google import genai
 
 # ---------------------------------------------------------------- AI setup
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-API_KEY = os.environ.get("GEMINI_API_KEY")  # set as a Secret on Hugging Face
+API_KEY = os.environ.get("GEMINI_API_KEY")  # set as an environment variable on the host
 client = genai.Client(api_key=API_KEY) if API_KEY else None
 
 # --------------------------------------------------------------- constants
@@ -478,4 +478,5 @@ with gr.Blocks(title="Smart Expense Tracker") as demo:
             generate_report, inputs=state, outputs=[report_file, report_status])
 
 if __name__ == "__main__":
-    demo.launch()
+    # Hosts such as Render provide the port in the PORT environment variable.
+    demo.launch(server_name="0.0.0.0", server_port=int(os.environ.get("PORT", 7860)))
