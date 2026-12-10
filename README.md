@@ -1,71 +1,30 @@
----
-title: Smart Expense Tracker
-emoji: 💰
-colorFrom: indigo
-colorTo: blue
-sdk: gradio
-app_file: app.py
-pinned: false
----
+# Smart Expense Tracker
 
-# 💰 Smart Expense Tracker
-
-A personal finance web app that tracks income and expenses, plans monthly budgets, and uses an LLM (Google Gemini) to suggest categories and write plain-English monthly summaries.
-
-**Live demo:** _add your Hugging Face Space link here_
+A personal finance tracker with individual accounts, built using Flask, SQLite, HTML, CSS, JavaScript and optional Google Gemini AI.
 
 ## Features
+- Register, login and logout with securely hashed passwords.
+- Private per-user income, expense, transaction and budget records.
+- Dashboard with total income, expenses, available balance and monthly totals.
+- Category-wise spending charts and highest-spend ranking (Food, Rent, Travel, Shopping, etc.).
+- Add, edit, delete, search and date-filter transactions.
+- Monthly budget allocation and budget-vs-actual analysis.
+- Gemini category suggestions and monthly summaries (optional).
+- Download a personal TXT report.
 
-**Expense and income management**
-- Add, edit and delete transactions with input validation
-- Filter by date (today, last 7 days, this month, last 30 days, custom range)
-- Dashboard with total income, expenses and balance
-
-**Budget planning and insights**
-- Allocate a monthly salary across categories (must total 100%)
-- Compare budget with actual spending for the current month
-- Category-wise expense analysis and financial tips
-- Download a TXT report
-
-**AI features (Gemini)**
-- **Suggest category with AI:** type a description such as "Swiggy dinner" and the model picks the matching category. The reply is checked against the allowed list, and the app falls back safely if the API fails.
-- **AI monthly summary:** Python calculates the totals and budget comparison, and the model only writes the explanation, so the numbers are never made up.
-
-## How it works
-
-1. The user adds transactions, which are kept per session in `gr.State`.
-2. Python handles validation, totals, filtering and budget maths.
-3. For the AI features, a short prompt with the relevant facts is sent to the Gemini API.
-4. The model's output is validated before it is shown or applied.
-
-## Tech stack
-
-Python, Gradio, Google Gemini API (`google-genai`), object-oriented design in the original notebook version.
-
-## Run locally
-
-```bash
-git clone https://github.com/karthikeyan1260/Smart-Expense-Tracker.git
-cd Smart-Expense-Tracker
-pip install -r requirements.txt
-export GEMINI_API_KEY="your-key"   # Windows PowerShell: $env:GEMINI_API_KEY="your-key"
+## Run on Windows CMD
+```cmd
+py -m venv .venv
+.venv\Scripts\activate
+python -m pip install -r requirements.txt
+set "FLASK_SECRET_KEY=replace-with-a-long-random-secret"
+set "GEMINI_API_KEY=your-new-gemini-key"
 python app.py
 ```
+Open http://127.0.0.1:5000. Gemini is optional; all tracking features work without it.
 
-Without an API key the app still works. Only the two AI features are disabled.
+## Database and security
+SQLite database is created at data/expenses.db. Passwords are stored as Werkzeug password hashes, never plaintext. Each database query for personal records is scoped to the authenticated user. Use a long, stable FLASK_SECRET_KEY in production, HTTPS with COOKIE_SECURE=1, and persistent storage for data/expenses.db. Do not commit API keys or the database. Add HTTPS and CSRF protection before exposing form actions publicly; use a trusted production WSGI server (Gunicorn on Linux).
 
-## Notes
-
-- Data is stored per browser session and is not saved permanently, so the public demo never mixes visitors' data.
-- The model name can be changed with the `GEMINI_MODEL` environment variable.
-
-## Future improvements
-
-- Database storage and user login
-- Interactive charts
-- Recurring transactions
-- CSV and Excel export
-
-## Author
-
-Karthikeyan, [GitHub](https://github.com/karthikeyan1260) · [LinkedIn](https://www.linkedin.com/in/karthikeyans12)
+## Stack
+Python, Flask, SQLite, Werkzeug, HTML5, CSS3, JavaScript, Chart.js, Google Gemini API.
