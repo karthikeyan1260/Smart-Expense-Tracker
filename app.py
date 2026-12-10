@@ -1,482 +1,225 @@
-"""Smart Expense Tracker: expense tracking, budget planning and AI insights.
-
-Data is kept per visitor session (gr.State), so people trying the demo never
-see each other's transactions. Nothing is written to disk except the TXT
-report a visitor asks to download.
-"""
-import os
-import random
-import tempfile
-import uuid
+import io, json, os, secrets, sqlite3, uuid
 from datetime import date, datetime, timedelta
+from functools import wraps
+from flask import Flask, g, jsonify, render_template, request, redirect, url_for, session, send_file, flash
+from werkzeug.security import generate_password_hash, check_password_hash
+try:
+    from google import genai
+except ImportError:
+    genai=None
 
-import gradio as gr
-from google import genai
+BASE=os.path.abspath(os.path.dirname(__file__))
+os.makedirs(os.path.join(BASE,"data"),exist_ok=True)
+DB=os.path.join(BASE,"data","expenses.db")
+app=Flask(__name__)
+app.secret_key=os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
+app.config.update(SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE="Lax",
+ SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE","0")=="1",PERMANENT_SESSION_LIFETIME=timedelta(days=7))
+EXPENSE_CATEGORIES=["Rent & Bills","Food","Travel","Shopping","Entertainment","Healthcare","Education","Emergency Fund","Other Expenses"]
+INCOME_CATEGORIES=["Salary","Freelancing","Business","Investment","Other Income"]
+BUDGET_CATEGORIES=["Rent & Bills","Food","Travel","Savings","Emergency Fund","Shopping","Entertainment","Other Expenses"]
+DEFAULT_BUDGET={"Rent & Bills":30,"Food":15,"Travel":10,"Savings":20,"Emergency Fund":10,"Shopping":5,"Entertainment":5,"Other Expenses":5}
 
-# ---------------------------------------------------------------- AI setup
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-API_KEY = os.environ.get("GEMINI_API_KEY")  # set as an environment variable on the host
-client = genai.Client(api_key=API_KEY) if API_KEY else None
+def connect():
+ c=sqlite3.connect(DB); c.row_factory=sqlite3.Row; c.execute("PRAGMA foreign_keys=ON"); return c
+def init_db():
+ c=connect()
+ c.executescript("""
+ CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,email TEXT NOT NULL UNIQUE,password_hash TEXT NOT NULL,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+ CREATE TABLE IF NOT EXISTS transactions(id TEXT PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,type TEXT NOT NULL CHECK(type IN ('Income','Expense')),amount REAL NOT NULL CHECK(amount>0),category TEXT NOT NULL,description TEXT DEFAULT '',date TEXT NOT NULL,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+ CREATE INDEX IF NOT EXISTS idx_tx_user_date ON transactions(user_id,date);
+ CREATE TABLE IF NOT EXISTS budgets(user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,salary REAL NOT NULL,allocations TEXT NOT NULL);
+ """); c.commit(); c.close()
+def db():
+ if "db" not in g: g.db=connect()
+ return g.db
+@app.teardown_appcontext
+def close_db(_):
+ c=g.pop("db",None)
+ if c: c.close()
+def logged_in(fn):
+ @wraps(fn)
+ def wrapped(*a,**kw):
+  if not session.get("user_id"):
+   if request.path.startswith("/api/"): return jsonify(ok=False,message="Please log in to continue."),401
+   return redirect(url_for("login"))
+  return fn(*a,**kw)
+ return wrapped
+def current_user():
+ return db().execute("SELECT id,name,email FROM users WHERE id=?",(session.get("user_id"),)).fetchone()
+def rows():
+ return [dict(x) for x in db().execute("SELECT id,type,amount,category,description,date FROM transactions WHERE user_id=? ORDER BY date DESC,created_at DESC",(session["user_id"],)).fetchall()]
+def money(v): return "₹{:,.2f}".format(float(v))
+def totals(items):
+ inc=sum(x["amount"] for x in items if x["type"]=="Income")
+ exp=sum(x["amount"] for x in items if x["type"]=="Expense")
+ return round(inc,2),round(exp,2),round(inc-exp,2)
+def get_budget():
+ x=db().execute("SELECT salary,allocations FROM budgets WHERE user_id=?",(session["user_id"],)).fetchone()
+ return {"salary":float(x["salary"]),"allocations":json.loads(x["allocations"])} if x else {"salary":0,"allocations":DEFAULT_BUDGET.copy()}
+def valid_tx(d):
+ typ=d.get("type"); cats=INCOME_CATEGORIES if typ=="Income" else EXPENSE_CATEGORIES
+ try: amount=float(d.get("amount"))
+ except (TypeError,ValueError): return None,"Enter a valid amount."
+ if typ not in ("Income","Expense") or amount<=0: return None,"Choose a valid type and amount greater than zero."
+ if d.get("category") not in cats: return None,"Choose a valid category."
+ try: datetime.strptime(d.get("date",""),"%Y-%m-%d")
+ except (ValueError,TypeError): return None,"Enter a valid date."
+ return {"type":typ,"amount":round(amount,2),"category":d["category"],"description":str(d.get("description") or "").strip()[:250],"date":d["date"]},None
 
-# --------------------------------------------------------------- constants
-EXPENSE_CATEGORIES = [
-    "Rent & Bills", "Food", "Travel", "Shopping", "Entertainment",
-    "Healthcare", "Education", "Emergency Fund", "Other Expenses",
-]
-INCOME_CATEGORIES = ["Salary", "Freelancing", "Business", "Investment", "Other Income"]
-
-DEFAULT_BUDGET = {
-    "Rent & Bills": 30, "Food": 15, "Travel": 10, "Savings": 20,
-    "Emergency Fund": 10, "Shopping": 5, "Entertainment": 5, "Other Expenses": 5,
-}
-
-FILTERS = ["All", "Today", "Last 7 Days", "This Month", "Last 30 Days", "Custom"]
-
-TIPS = {
-    "Saving": ["Save a portion of your income every month.", "Build an emergency savings fund.",
-               "Set a specific savings goal.", "Automate your monthly savings."],
-    "Budgeting": ["Track expenses regularly.", "Review your budget every month.",
-                  "Avoid unnecessary purchases.", "Set spending limits for each category."],
-    "Shopping": ["Compare prices before purchasing.", "Make a shopping list before buying.",
-                 "Avoid impulse purchases.", "Wait before purchasing non-essential items."],
-    "Food": ["Plan meals to reduce food expenses.", "Prepare meals at home when practical.",
-             "Avoid unnecessary food waste.", "Plan grocery shopping."],
-    "Investment": ["Learn about investment risks before investing.", "Understand your financial goals.",
-                   "Avoid decisions based only on trends.", "Consider qualified financial advice."],
-    "Emergency": ["Keep emergency savings separate.", "Plan for unexpected expenses.",
-                  "Review your emergency fund periodically.",
-                  "Avoid using emergency savings for routine purchases."],
-}
-
-
-def new_state():
-    return {"transactions": [], "budget": {"salary": 0, "allocations": DEFAULT_BUDGET.copy()}}
-
-
-def money(value):
-    return f"₹{value:,.2f}"
-
-
-# ------------------------------------------------------ transaction logic
-def totals(records):
-    income = sum(t["amount"] for t in records if t["type"] == "Income")
-    expenses = sum(t["amount"] for t in records if t["type"] == "Expense")
-    return income, expenses, income - expenses
-
-
-def validate(tx_type, amount, category, tx_date):
-    if tx_type not in ("Income", "Expense"):
-        return "Invalid transaction type."
-    try:
-        if float(amount) <= 0:
-            return "Amount must be greater than zero."
-    except (ValueError, TypeError):
-        return "Enter a valid numeric amount."
-    valid = INCOME_CATEGORIES if tx_type == "Income" else EXPENSE_CATEGORIES
-    if category not in valid:
-        return "Choose a category that matches the transaction type."
-    try:
-        datetime.strptime(tx_date, "%Y-%m-%d")
-    except (ValueError, TypeError):
-        return "Date must use YYYY-MM-DD format."
-    return None
-
-
-def history_text(records):
-    if not records:
-        return "No transactions found."
-    rows = sorted(records, key=lambda t: (t["date"], t["id"]), reverse=True)
-    return "\n".join(
-        f"ID: {t['id']}\nDate: {t['date']}\nType: {t['type']}\nCategory: {t['category']}\n"
-        f"Amount: {money(t['amount'])}\nDescription: {t['description']}\n" + "-" * 40
-        for t in rows
-    )
-
-
-def dashboard_values(state):
-    records = state["transactions"]
-    income, expenses, balance = totals(records)
-    return money(income), money(expenses), money(balance), history_text(records)
-
-
-def add_transaction(state, tx_type, amount, category, description, tx_date):
-    error = validate(tx_type, amount, category, tx_date)
-    if error:
-        return (state, error, *dashboard_values(state))
-    item = {
-        "id": str(uuid.uuid4())[:8], "type": tx_type, "amount": round(float(amount), 2),
-        "category": category, "description": (description or "").strip(), "date": tx_date,
-    }
-    state["transactions"].append(item)
-    return (state, f"Added successfully. Transaction ID: {item['id']}", *dashboard_values(state))
-
-
-def edit_transaction(state, tx_id, tx_type, amount, category, description, tx_date):
-    tx_id = (tx_id or "").strip()
-    if not tx_id:
-        return state, "Enter a transaction ID."
-    error = validate(tx_type, amount, category, tx_date)
-    if error:
-        return state, error
-    for item in state["transactions"]:
-        if item["id"] == tx_id:
-            item.update({"type": tx_type, "amount": round(float(amount), 2), "category": category,
-                         "description": (description or "").strip(), "date": tx_date})
-            return state, "Transaction updated successfully."
-    return state, "Transaction ID not found."
-
-
-def delete_transaction(state, tx_id):
-    tx_id = (tx_id or "").strip()
-    if not tx_id:
-        return state, "Enter a transaction ID."
-    before = len(state["transactions"])
-    state["transactions"] = [t for t in state["transactions"] if t["id"] != tx_id]
-    if len(state["transactions"]) == before:
-        return state, "Transaction ID not found."
-    return state, "Transaction deleted successfully."
-
-
-def filter_transactions(state, filter_type, start_date, end_date):
-    today = date.today()
-    if filter_type == "Today":
-        start = end = today
-    elif filter_type == "Last 7 Days":
-        start, end = today - timedelta(days=6), today
-    elif filter_type == "This Month":
-        start, end = today.replace(day=1), today
-    elif filter_type == "Last 30 Days":
-        start, end = today - timedelta(days=29), today
-    elif filter_type == "Custom":
-        try:
-            start = datetime.strptime(start_date, "%Y-%m-%d").date()
-            end = datetime.strptime(end_date, "%Y-%m-%d").date()
-        except (ValueError, TypeError):
-            return "Enter valid dates in YYYY-MM-DD format.", ""
-        if start > end:
-            return "Start date cannot be after end date.", ""
-    else:
-        return "Showing all transactions.", history_text(state["transactions"])
-    records = [t for t in state["transactions"]
-               if start <= datetime.strptime(t["date"], "%Y-%m-%d").date() <= end]
-    return f"Showing transactions from {start} to {end}.", history_text(records)
-
-
-def load_sample_data(state):
-    today = date.today().isoformat()
-    samples = [
-        ("Income", 30000, "Salary", "Monthly salary"),
-        ("Expense", 9000, "Rent & Bills", "House rent"),
-        ("Expense", 450, "Food", "Swiggy dinner"),
-        ("Expense", 1200, "Food", "Groceries"),
-        ("Expense", 180, "Travel", "Uber to office"),
-        ("Expense", 2499, "Shopping", "Online shopping"),
-        ("Expense", 399, "Entertainment", "Movie tickets"),
-    ]
-    state["transactions"] = []  # replace any earlier data so repeated clicks never duplicate
-    for tx_type, amount, category, description in samples:
-        state["transactions"].append({
-            "id": str(uuid.uuid4())[:8], "type": tx_type, "amount": float(amount),
-            "category": category, "description": description, "date": today})
-    state["budget"] = {"salary": 30000, "allocations": DEFAULT_BUDGET.copy()}
-    return (state, *dashboard_values(state))
-
-
-# ----------------------------------------------------- budget and insights
-def save_budget(state, salary, rent, food, travel, savings, emergency, shopping, entertainment, other):
-    try:
-        salary = float(salary)
-        if salary <= 0:
-            return state, "Salary must be greater than zero.", ""
-        allocations = {
-            "Rent & Bills": float(rent), "Food": float(food), "Travel": float(travel),
-            "Savings": float(savings), "Emergency Fund": float(emergency),
-            "Shopping": float(shopping), "Entertainment": float(entertainment),
-            "Other Expenses": float(other),
-        }
-    except (ValueError, TypeError):
-        return state, "Enter valid numeric values.", ""
-    for category, pct in allocations.items():
-        if not 0 <= pct <= 100:
-            return state, f"{category}: percentage must be between 0 and 100.", ""
-    total = sum(allocations.values())
-    if round(total, 2) != 100:
-        return state, f"Allocation totals {total}%. It must equal 100%.", ""
-    state["budget"] = {"salary": salary, "allocations": allocations}
-    lines = ["MONTHLY BUDGET PLAN"]
-    for category, pct in allocations.items():
-        lines.append(f"{category}: {pct}% = {money(salary * pct / 100)}")
-    lines.append(f"Total Salary: {money(salary)}")
-    return state, "Budget saved successfully.", "\n".join(lines)
-
-
-def current_month_spending(state):
-    month = date.today().strftime("%Y-%m")
-    spent = {}
-    for t in state["transactions"]:
-        if t["type"] == "Expense" and t["date"][:7] == month:
-            spent[t["category"]] = spent.get(t["category"], 0) + t["amount"]
-    return spent
-
-
-def analyze_budget(state):
-    salary = state["budget"]["salary"]
-    allocations = state["budget"]["allocations"]
-    if salary <= 0:
-        return "Set your monthly salary and save a budget first."
-    spent_by = current_month_spending(state)
-    lines = ["CURRENT MONTH BUDGET ANALYSIS"]
-    total = 0
-    for category, pct in allocations.items():
-        allocated = salary * pct / 100
-        spent = spent_by.get(category, 0)
-        total += spent
-        remaining = allocated - spent
-        status = "Within Budget" if remaining >= 0 else "Budget Exceeded"
-        lines.append(f"\n{category}\nAllocated: {money(allocated)}\nSpent: {money(spent)}\n"
-                     f"Remaining: {money(remaining)}\nStatus: {status}")
-    unbudgeted = {c: a for c, a in spent_by.items() if c not in allocations}
-    for category, amount in unbudgeted.items():
-        total += amount
-        lines.append(f"\n{category}\nSpent: {money(amount)}\nStatus: No budget set")
-    lines += ["-" * 40, f"Total Expenses: {money(total)}", f"Remaining Salary: {money(salary - total)}"]
-    return "\n".join(lines)
-
-
-def generate_tips(salary, expenses):
-    try:
-        salary, expenses = float(salary), float(expenses)
-    except (ValueError, TypeError):
-        return "Enter valid numeric values."
-    if salary <= 0:
-        return "Enter a valid monthly salary."
-    if expenses < 0:
-        return "Expenses cannot be negative."
-    remaining = salary - expenses
-    lines = ["PERSONAL FINANCIAL TIPS"]
-    for category in random.sample(list(TIPS), 5):
-        lines.append(f"\n{category}: {random.choice(TIPS[category])}")
-    lines += ["-" * 40, f"Monthly Salary: {money(salary)}", f"Monthly Expenses: {money(expenses)}",
-              f"Remaining Amount: {money(remaining)}"]
-    if remaining < 0:
-        lines.append("Suggestion: Expenses exceed income. Review your spending.")
-    else:
-        pct = remaining / salary * 100
-        lines.append(f"Remaining Income: {pct:.2f}%")
-        if pct < 10:
-            lines.append("Suggestion: Review discretionary spending and build savings gradually.")
-        elif pct < 20:
-            lines.append("Suggestion: Consider increasing savings gradually.")
-        else:
-            lines.append("Suggestion: Continue monitoring your spending and savings.")
-    return "\n".join(lines)
-
-
-def category_analysis(state):
-    totals_by = {}
-    for t in state["transactions"]:
-        if t["type"] == "Expense":
-            totals_by[t["category"]] = totals_by.get(t["category"], 0) + t["amount"]
-    if not totals_by:
-        return "No expense records found."
-    lines = ["CATEGORY EXPENSE ANALYSIS"]
-    for category, amount in sorted(totals_by.items(), key=lambda p: p[1], reverse=True):
-        lines.append(f"{category}: {money(amount)}")
-    return "\n".join(lines)
-
-
-def generate_report(state):
-    records = state["transactions"]
-    if not records:
-        return None, "No transactions available."
-    income, expenses, balance = totals(records)
-    lines = [
-        "SMART EXPENSE TRACKER REPORT", "=" * 45,
-        f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-        f"Total Income: {money(income)}", f"Total Expenses: {money(expenses)}",
-        f"Available Balance: {money(balance)}", "=" * 45, "", history_text(records),
-    ]
-    handle = tempfile.NamedTemporaryFile("w", suffix=".txt", prefix="expense_report_",
-                                         delete=False, encoding="utf-8")
-    with handle:
-        handle.write("\n".join(lines))
-    return handle.name, "Report generated successfully."
-
-
-# ------------------------------------------------------------- AI features
-def suggest_category(description, tx_type):
-    """Suggest a category for a description. Leaves the dropdown unchanged on any problem."""
-    choices = INCOME_CATEGORIES if tx_type == "Income" else EXPENSE_CATEGORIES
-    if client is None or not (description or "").strip():
-        return gr.Dropdown()
-    prompt = (f"Classify this {tx_type.lower()} into exactly one of: {', '.join(choices)}.\n"
-              f"Description: {description}\nReply with the category name only.")
-    try:
-        reply = client.models.generate_content(model=MODEL, contents=prompt).text.strip()
-    except Exception:
-        return gr.Dropdown()
-    return gr.Dropdown(value=reply) if reply in choices else gr.Dropdown()
-
-
-def ai_monthly_summary(state):
-    """Python does the maths; the model only writes the explanation."""
-    if client is None:
-        return "AI is not configured. Add a GEMINI_API_KEY secret to enable this feature."
-    month = date.today().strftime("%Y-%m")
-    items = [t for t in state["transactions"] if t["date"][:7] == month]
-    expenses = [t for t in items if t["type"] == "Expense"]
-    if not expenses:
-        return "No expenses recorded this month yet. Add some transactions or load the sample data."
-    income = sum(t["amount"] for t in items if t["type"] == "Income")
-    total = sum(t["amount"] for t in expenses)
-    spent = current_month_spending(state)
-    salary = state["budget"]["salary"]
-    allocations = state["budget"]["allocations"]
-    facts = [f"Month: {month}", f"Income recorded: Rs {income:,.0f}", f"Total expenses: Rs {total:,.0f}"]
-    if salary > 0:
-        facts.append(f"Planned monthly salary: Rs {salary:,.0f}")
-    facts.append("Spending by category (highest first):")
-    for category, amount in sorted(spent.items(), key=lambda p: p[1], reverse=True):
-        share = amount / total * 100
-        if salary > 0 and category in allocations:
-            budget = salary * allocations[category] / 100
-            facts.append(f"- {category}: Rs {amount:,.0f} ({share:.0f}% of spending), budget Rs {budget:,.0f}")
-        else:
-            facts.append(f"- {category}: Rs {amount:,.0f} ({share:.0f}% of spending), no budget set")
-    prompt = (
-        "You are a friendly personal finance assistant. Using ONLY the numbers below, write a "
-        "summary of at most 90 words in plain English: name the biggest spending category, "
-        "mention any category over its budget, and give one practical suggestion. "
-        "Do not invent numbers. Do not give investment advice. "
-        "Start directly with the summary: no greeting and no closing offer.\n\n" + "\n".join(facts)
-    )
-    try:
-        return client.models.generate_content(model=MODEL, contents=prompt).text.strip()
-    except Exception:
-        return "Could not generate the summary right now. Please try again in a minute."
-
-
-# ---------------------------------------------------------------------- UI
-def category_choices(tx_type):
-    choices = INCOME_CATEGORIES if tx_type == "Income" else EXPENSE_CATEGORIES
-    return gr.Dropdown(choices=choices, value=choices[0])
-
-
-with gr.Blocks(title="Smart Expense Tracker") as demo:
-    state = gr.State(new_state())
-    gr.Markdown(
-        "# 💰 Smart Expense Tracker\n"
-        "Track income and expenses, plan a budget, and get AI help with categories and monthly summaries.\n\n"
-        "*Demo note: your data lives only in this browser session. Click **Load sample data** on the "
-        "Dashboard to try everything quickly.*"
-    )
-
-    with gr.Tab("Dashboard"):
-        with gr.Row():
-            income_out = gr.Textbox(label="Total Income", interactive=False)
-            expense_out = gr.Textbox(label="Total Expenses", interactive=False)
-            balance_out = gr.Textbox(label="Balance", interactive=False)
-        history_out = gr.Textbox(label="Transaction History", lines=15, interactive=False)
-        with gr.Row():
-            gr.Button("Refresh Dashboard").click(
-                dashboard_values, inputs=state, outputs=[income_out, expense_out, balance_out, history_out])
-            gr.Button("Load sample data", variant="primary").click(
-                load_sample_data, inputs=state,
-                outputs=[state, income_out, expense_out, balance_out, history_out])
-
-    with gr.Tab("Add Transaction"):
-        tx_type = gr.Radio(["Income", "Expense"], value="Expense", label="Type")
-        tx_amount = gr.Number(label="Amount", precision=2)
-        tx_category = gr.Dropdown(EXPENSE_CATEGORIES, value="Food", label="Category")
-        tx_description = gr.Textbox(label="Description (e.g. Swiggy dinner)")
-        suggest_btn = gr.Button("✨ Suggest category with AI")
-        tx_date = gr.Textbox(label="Date (YYYY-MM-DD)", value=date.today().isoformat())
-        tx_message = gr.Textbox(label="Result", interactive=False)
-        tx_type.change(category_choices, inputs=tx_type, outputs=tx_category)
-        suggest_btn.click(suggest_category, inputs=[tx_description, tx_type], outputs=tx_category)
-        gr.Button("Add Transaction", variant="primary").click(
-            add_transaction,
-            inputs=[state, tx_type, tx_amount, tx_category, tx_description, tx_date],
-            outputs=[state, tx_message, income_out, expense_out, balance_out, history_out])
-
-    with gr.Tab("Transaction History"):
-        date_filter = gr.Dropdown(FILTERS, value="All", label="Date Filter")
-        custom_start = gr.Textbox(label="Start Date (YYYY-MM-DD)")
-        custom_end = gr.Textbox(label="End Date (YYYY-MM-DD)")
-        filter_message = gr.Textbox(label="Filter Status", interactive=False)
-        filtered_out = gr.Textbox(label="Filtered Transactions", lines=20, interactive=False)
-        gr.Button("Apply Filter").click(
-            filter_transactions, inputs=[state, date_filter, custom_start, custom_end],
-            outputs=[filter_message, filtered_out])
-
-    with gr.Tab("Edit Transaction"):
-        edit_id = gr.Textbox(label="Transaction ID")
-        edit_type = gr.Radio(["Income", "Expense"], value="Expense", label="Type")
-        edit_amount = gr.Number(label="New Amount", precision=2)
-        edit_category = gr.Dropdown(EXPENSE_CATEGORIES, value="Food", label="Category")
-        edit_description = gr.Textbox(label="New Description")
-        edit_date = gr.Textbox(label="New Date (YYYY-MM-DD)", value=date.today().isoformat())
-        edit_result = gr.Textbox(label="Result", interactive=False)
-        edit_type.change(category_choices, inputs=edit_type, outputs=edit_category)
-        gr.Button("Update Transaction").click(
-            edit_transaction,
-            inputs=[state, edit_id, edit_type, edit_amount, edit_category, edit_description, edit_date],
-            outputs=[state, edit_result])
-
-    with gr.Tab("Delete Transaction"):
-        delete_id = gr.Textbox(label="Transaction ID")
-        delete_result = gr.Textbox(label="Result", interactive=False)
-        gr.Button("Delete Transaction", variant="stop").click(
-            delete_transaction, inputs=[state, delete_id], outputs=[state, delete_result])
-
-    with gr.Tab("Budget Planning"):
-        salary_input = gr.Number(label="Monthly Salary", value=30000, precision=2)
-        with gr.Row():
-            rent = gr.Number(label="Rent & Bills (%)", value=30)
-            food = gr.Number(label="Food (%)", value=15)
-            travel = gr.Number(label="Travel (%)", value=10)
-        with gr.Row():
-            savings = gr.Number(label="Savings (%)", value=20)
-            emergency = gr.Number(label="Emergency Fund (%)", value=10)
-        with gr.Row():
-            shopping = gr.Number(label="Shopping (%)", value=5)
-            entertainment = gr.Number(label="Entertainment (%)", value=5)
-            other = gr.Number(label="Other Expenses (%)", value=5)
-        budget_status = gr.Textbox(label="Status", interactive=False)
-        budget_plan_out = gr.Textbox(label="Budget Plan", lines=12, interactive=False)
-        gr.Button("Save Budget Plan", variant="primary").click(
-            save_budget,
-            inputs=[state, salary_input, rent, food, travel, savings, emergency, shopping, entertainment, other],
-            outputs=[state, budget_status, budget_plan_out])
-
-    with gr.Tab("Budget Analysis"):
-        analysis_out = gr.Textbox(label="Current Month Analysis", lines=22, interactive=False)
-        gr.Button("Analyze Budget").click(analyze_budget, inputs=state, outputs=analysis_out)
-
-    with gr.Tab("Financial Tips"):
-        tips_salary = gr.Number(label="Monthly Salary", value=30000)
-        tips_expenses = gr.Number(label="Monthly Expenses", value=15000)
-        tips_out = gr.Textbox(label="Financial Tips", lines=18, interactive=False)
-        gr.Button("Generate Tips", variant="primary").click(
-            generate_tips, inputs=[tips_salary, tips_expenses], outputs=tips_out)
-
-    with gr.Tab("Category Analysis"):
-        category_out = gr.Textbox(label="Expense by Category", lines=12, interactive=False)
-        gr.Button("Analyze Categories").click(category_analysis, inputs=state, outputs=category_out)
-
-    with gr.Tab("✨ AI Summary"):
-        gr.Markdown("Python calculates this month's totals and budget comparison. "
-                    "The AI model only writes the plain-English explanation.")
-        ai_out = gr.Textbox(label="AI Monthly Summary", lines=8, interactive=False)
-        gr.Button("Generate AI Summary", variant="primary").click(
-            ai_monthly_summary, inputs=state, outputs=ai_out)
-
-    with gr.Tab("Reports"):
-        report_file = gr.File(label="Download TXT Report")
-        report_status = gr.Textbox(label="Report Status", interactive=False)
-        gr.Button("Generate Report", variant="primary").click(
-            generate_report, inputs=state, outputs=[report_file, report_status])
-
-if __name__ == "__main__":
-    # Hosts such as Render provide the port in the PORT environment variable.
-    demo.launch(server_name="0.0.0.0", server_port=int(os.environ.get("PORT", 7860)))
+@app.get("/")
+def home(): return redirect(url_for("dashboard") if session.get("user_id") else url_for("login"))
+@app.route("/register",methods=["GET","POST"])
+def register():
+ if session.get("user_id"): return redirect(url_for("dashboard"))
+ if request.method=="POST":
+  name=request.form.get("name","").strip(); email=request.form.get("email","").strip().lower(); pw=request.form.get("password","")
+  if len(name)<2 or len(name)>80: flash("Enter a name between 2 and 80 characters.","error")
+  elif "@" not in email or len(email)>254: flash("Enter a valid email address.","error")
+  elif len(pw)<10: flash("Use a password with at least 10 characters.","error")
+  else:
+   try:
+    cur=db().execute("INSERT INTO users(name,email,password_hash) VALUES(?,?,?)",(name,email,generate_password_hash(pw))); db().commit()
+    session.clear(); session["user_id"]=cur.lastrowid; session.permanent=True
+    return redirect(url_for("dashboard"))
+   except sqlite3.IntegrityError: flash("An account with that email already exists.","error")
+ return render_template("auth.html",mode="register")
+@app.route("/login",methods=["GET","POST"])
+def login():
+ if session.get("user_id"): return redirect(url_for("dashboard"))
+ if request.method=="POST":
+  email=request.form.get("email","").strip().lower(); pw=request.form.get("password","")
+  u=db().execute("SELECT id,password_hash FROM users WHERE email=?",(email,)).fetchone()
+  if u and check_password_hash(u["password_hash"],pw):
+   session.clear(); session["user_id"]=u["id"]; session.permanent=True
+   return redirect(url_for("dashboard"))
+  flash("Email or password is incorrect.","error")
+ return render_template("auth.html",mode="login")
+@app.post("/logout")
+@logged_in
+def logout(): session.clear(); return redirect(url_for("login"))
+@app.get("/dashboard")
+@logged_in
+def dashboard(): return render_template("index.html",user=current_user(),today=date.today().isoformat(),expense_categories=EXPENSE_CATEGORIES,income_categories=INCOME_CATEGORIES)
+@app.get("/api/dashboard")
+@logged_in
+def api_dashboard():
+ allrows=rows(); inc,exp,bal=totals(allrows); month=date.today().strftime("%Y-%m")
+ mi,me,_=totals([x for x in allrows if x["date"].startswith(month)])
+ return jsonify(ok=True,name=current_user()["name"],income=inc,expenses=exp,balance=bal,month_income=mi,month_expenses=me,transactions=allrows[:7],transaction_count=len(allrows),budget=get_budget())
+@app.get("/api/transactions")
+@logged_in
+def list_transactions():
+ items=rows(); f=request.args.get("filter","All"); today=date.today()
+ if f=="Today": start=end=today
+ elif f=="Last 7 Days": start,end=today-timedelta(days=6),today
+ elif f=="This Month": start,end=today.replace(day=1),today
+ elif f=="Last 30 Days": start,end=today-timedelta(days=29),today
+ elif f=="Custom":
+  try: start=date.fromisoformat(request.args["start"]); end=date.fromisoformat(request.args["end"])
+  except (KeyError,ValueError): return jsonify(ok=False,message="Choose valid custom dates."),400
+  if start>end: return jsonify(ok=False,message="Start date must be before end date."),400
+ else: return jsonify(ok=True,transactions=items)
+ return jsonify(ok=True,transactions=[x for x in items if start<=date.fromisoformat(x["date"])<=end])
+@app.post("/api/transactions")
+@logged_in
+def add_tx():
+ d,e=valid_tx(request.get_json(silent=True) or {})
+ if e:return jsonify(ok=False,message=e),400
+ tid=str(uuid.uuid4())[:12]
+ db().execute("INSERT INTO transactions(id,user_id,type,amount,category,description,date) VALUES(?,?,?,?,?,?,?)",(tid,session["user_id"],d["type"],d["amount"],d["category"],d["description"],d["date"]));db().commit()
+ return jsonify(ok=True,message="Transaction saved.",id=tid)
+@app.put("/api/transactions/<tid>")
+@logged_in
+def edit_tx(tid):
+ d,e=valid_tx(request.get_json(silent=True) or {})
+ if e:return jsonify(ok=False,message=e),400
+ cur=db().execute("UPDATE transactions SET type=?,amount=?,category=?,description=?,date=? WHERE id=? AND user_id=?",(d["type"],d["amount"],d["category"],d["description"],d["date"],tid,session["user_id"]));db().commit()
+ if not cur.rowcount:return jsonify(ok=False,message="Transaction not found."),404
+ return jsonify(ok=True,message="Transaction updated.")
+@app.delete("/api/transactions/<tid>")
+@logged_in
+def delete_tx(tid):
+ cur=db().execute("DELETE FROM transactions WHERE id=? AND user_id=?",(tid,session["user_id"]));db().commit()
+ if not cur.rowcount:return jsonify(ok=False,message="Transaction not found."),404
+ return jsonify(ok=True,message="Transaction deleted.")
+@app.get("/api/category-analysis")
+@logged_in
+def category_analysis():
+ agg={}
+ for x in rows():
+  if x["type"]=="Expense":agg[x["category"]]=agg.get(x["category"],0)+x["amount"]
+ return jsonify(ok=True,items=[{"category":k,"amount":v} for k,v in sorted(agg.items(),key=lambda z:z[1],reverse=True)])
+@app.get("/api/budget")
+@logged_in
+def budget_get():return jsonify(ok=True,budget=get_budget())
+@app.post("/api/budget")
+@logged_in
+def budget_save():
+ d=request.get_json(silent=True) or {}
+ try: salary=float(d.get("salary")); a={k:float(v) for k,v in d.get("allocations",{}).items()}
+ except (TypeError,ValueError):return jsonify(ok=False,message="Enter valid budget numbers."),400
+ if salary<=0 or set(a)!=set(DEFAULT_BUDGET) or any(v<0 or v>100 for v in a.values()) or round(sum(a.values()),2)!=100:
+  return jsonify(ok=False,message="Salary must be positive and all allocations must total exactly 100%."),400
+ db().execute("INSERT INTO budgets(user_id,salary,allocations) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET salary=excluded.salary,allocations=excluded.allocations",(session["user_id"],salary,json.dumps(a)));db().commit()
+ return jsonify(ok=True,message="Budget saved.")
+@app.get("/api/budget-analysis")
+@logged_in
+def budget_analysis():
+ b=get_budget()
+ if not b["salary"]:return jsonify(ok=True,message="Set your monthly salary and save a budget first.",items=[])
+ spent={}; month=date.today().strftime("%Y-%m")
+ for x in rows():
+  if x["type"]=="Expense" and x["date"].startswith(month):spent[x["category"]]=spent.get(x["category"],0)+x["amount"]
+ out=[]
+ for cat,pct in b["allocations"].items():
+  allocated=b["salary"]*pct/100; amount=spent.get(cat,0)
+  out.append({"category":cat,"allocated":allocated,"spent":amount,"remaining":allocated-amount,"status":"Within budget" if amount<=allocated else "Over budget"})
+ return jsonify(ok=True,items=out,total_expenses=sum(spent.values()),remaining_salary=b["salary"]-sum(spent.values()))
+@app.post("/api/tips")
+@logged_in
+def tips():
+ d=request.get_json(silent=True) or {}; spent={}
+ for x in rows():
+  if x["type"]=="Expense" and x["date"].startswith(date.today().strftime("%Y-%m")):spent[x["category"]]=spent.get(x["category"],0)+x["amount"]
+ return jsonify(ok=True,items=[{"category":k,"amount":v} for k,v in sorted(spent.items(),key=lambda z:z[1],reverse=True)])
+@app.post("/api/ai/suggest-category")
+@logged_in
+def ai_category():
+ d=request.get_json(silent=True) or {}; typ=d.get("type"); desc=str(d.get("description") or "").strip()
+ cats=INCOME_CATEGORIES if typ=="Income" else EXPENSE_CATEGORIES
+ if typ not in ("Income","Expense") or not desc:return jsonify(ok=False,message="Enter a description and transaction type."),400
+ key=os.environ.get("GEMINI_API_KEY")
+ if not key or genai is None:return jsonify(ok=False,message="Gemini is not configured on the server."),503
+ try:
+  client=genai.Client(api_key=key); model=os.environ.get("GEMINI_MODEL","gemini-3.5-flash-lite")
+  answer=client.models.generate_content(model=model,contents="Choose exactly one category from "+", ".join(cats)+". Description: "+desc).text.strip()
+  if answer not in cats:return jsonify(ok=False,message="AI suggestion was not a recognised category."),502
+  return jsonify(ok=True,category=answer)
+ except Exception:return jsonify(ok=False,message="Gemini request failed. Try again."),502
+@app.post("/api/ai/monthly-summary")
+@logged_in
+def ai_summary():
+ key=os.environ.get("GEMINI_API_KEY")
+ if not key or genai is None:return jsonify(ok=False,message="Gemini is not configured on the server."),503
+ month=date.today().strftime("%Y-%m"); items=[x for x in rows() if x["date"].startswith(month)]
+ inc,exp,_=totals(items); cats={}
+ for x in items:
+  if x["type"]=="Expense":cats[x["category"]]=cats.get(x["category"],0)+x["amount"]
+ facts="Income: "+money(inc)+"; Expenses: "+money(exp)+"; Spending: "+json.dumps(cats)
+ try:
+  c=genai.Client(api_key=key); result=c.models.generate_content(model=os.environ.get("GEMINI_MODEL","gemini-3.5-flash-lite"),contents="Summarise these personal finance figures in under 90 words. Identify largest category and one practical saving idea. Do not invent figures: "+facts).text.strip()
+  return jsonify(ok=True,summary=result)
+ except Exception:return jsonify(ok=False,message="Gemini summary failed. Try again."),502
+@app.get("/api/report")
+@logged_in
+def report():
+ items=rows()
+ if not items:return jsonify(ok=False,message="No transactions to export."),400
+ inc,exp,bal=totals(items); lines=["SMART EXPENSE TRACKER REPORT","Generated: "+datetime.now().isoformat(),"Income: "+money(inc),"Expenses: "+money(exp),"Balance: "+money(bal),"","TRANSACTIONS"]
+ for x in items:lines.append(f'{x["date"]} | {x["type"]} | {x["category"]} | {money(x["amount"])} | {x["description"]}')
+ return send_file(io.BytesIO("\n".join(lines).encode()),mimetype="text/plain",as_attachment=True,download_name="expense-report.txt")
+@app.get("/health")
+def health():return jsonify(status="ok")
+init_db()
+if __name__=="__main__":app.run(host="0.0.0.0",port=int(os.environ.get("PORT",5000)),debug=os.environ.get("FLASK_DEBUG")=="1")
